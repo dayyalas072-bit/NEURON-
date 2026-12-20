@@ -1,5 +1,5 @@
 
-name: ToolNeuron APK Builder
+name: ToolNeuron Complete APK Builder
 
 on:
   release:
@@ -7,51 +7,98 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag
+        description: GitHub Release tag
         required: true
         default: v1
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
+    name: Build ToolNeuron Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 120
 
     steps:
-      - name: Download ZIP
+      # 1. Checkout repository
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # 2. Download ZIP from Release
+      - name: Download ToolNeuron ZIP
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          mkdir source
+          mkdir -p source
+
           gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
             --pattern "ToolNeuron-re-write.zip" \
             --dir source
-          unzip source/ToolNeuron-re-write.zip -d source
 
-      - name: Setup Java
+      # 3. Extract ZIP automatically
+      - name: Extract Project ZIP
+        run: |
+          unzip -q source/ToolNeuron-re-write.zip -d source
+
+          test -f source/ToolNeuron-re-write/gradlew
+          test -f source/ToolNeuron-re-write/settings.gradle.kts
+          test -f source/ToolNeuron-re-write/app/build.gradle.kts
+
+          echo "ZIP extraction successful"
+
+      # 4. Setup Java
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
+          cache-dependency-path: source/ToolNeuron-re-write/**/*.gradle.kts
 
+      # 5. Setup Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install SDK
+      # 6. Install required Android tools
+      - name: Install Android SDK NDK CMake
         run: |
-          sdkmanager "platforms;android-37"
+          yes | sdkmanager --licenses || true
 
-      - name: Build APK
+          sdkmanager \
+            "platforms;android-37" \
+            "platforms;android-36-ext1" \
+            "ndk;28.2.13676358" \
+            "cmake;3.31.4"
+
+      # 7. Build Android APK
+      - name: Build ToolNeuron APK
         working-directory: source/ToolNeuron-re-write
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
 
-      - name: Upload APK
+          ./gradlew \
+            :app:assembleDebug \
+            --no-daemon \
+            --stacktrace
+
+      # 8. Verify APK
+      - name: Verify APK
+        run: |
+          find source/ToolNeuron-re-write/app/build/outputs/apk \
+            -name "*.apk" -type f
+
+          test -n "$(find source/ToolNeuron-re-write/app/build/outputs/apk/debug \
+            -name '*.apk' -type f -print -quit)"
+
+      # 9. Upload APK Artifact
+      - name: Upload ToolNeuron APK
         uses: actions/upload-artifact@v4
         with:
-          name: ToolNeuron-APK
+          name: ToolNeuron-Android-APK
           path: source/ToolNeuron-re-write/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 30
