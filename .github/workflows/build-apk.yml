@@ -1,5 +1,5 @@
 
-name: Build and Verify ToolNeuron APK
+name: Build ToolNeuron Android APK
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: toolneuron-android-build-${{ github.ref }}
+  group: toolneuron-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -34,36 +34,31 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
 
-      - name: Detect Android Project
+      - name: Detect Project Directory
         shell: bash
         run: |
           set -e
 
-          SETTINGS=$(find . -type f \
-            \( -name settings.gradle.kts -o -name settings.gradle \) \
-            -not -path './.git/*' | head -n 1)
+          if [ -f "settings.gradle.kts" ]; then
+            DIR="."
+          elif [ -f "ToolNeuron-re-write/settings.gradle.kts" ]; then
+            DIR="ToolNeuron-re-write"
+          else
+            SETTINGS=$(find . -type f \
+              -name settings.gradle.kts \
+              -not -path '*/.gradle/*' | head -n 1)
 
-          if [ -z "$SETTINGS" ]; then
-            echo "ERROR: Gradle settings file not found."
-            exit 1
+            if [ -z "$SETTINGS" ]; then
+              echo "ERROR: settings.gradle.kts not found"
+              exit 1
+            fi
+
+            DIR=$(dirname "$SETTINGS")
           fi
 
-          PROJECT_DIR=$(dirname "$SETTINGS")
-
-          if [ ! -f "$PROJECT_DIR/gradlew" ]; then
-            echo "ERROR: Gradle Wrapper not found."
-            exit 1
-          fi
-
-          if [ ! -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" ]; then
-            echo "ERROR: Gradle Wrapper JAR missing."
-            exit 1
-          fi
-
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project directory: $PROJECT_DIR"
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "Project directory: $DIR"
 
       - name: Locate Android SDK Manager
         shell: bash
@@ -74,28 +69,26 @@ jobs:
             -type f -name sdkmanager | sort -V | tail -n 1)
 
           if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found."
+            echo "ERROR: SDK Manager not found"
             exit 1
           fi
 
           if [ ! -x "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager is not executable."
+            echo "ERROR: SDK Manager is not executable"
             exit 1
           fi
 
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-
-          echo "SDK Manager:"
           "$SDKMANAGER" --version
 
-      - name: Accept Android SDK Licenses
+      - name: Accept SDK Licenses
         shell: bash
         run: |
           set -e
           yes | "$SDKMANAGER" \
             --sdk_root="$ANDROID_HOME" --licenses
 
-      - name: Install Android SDK Packages
+      - name: Install Android SDK and Native Tools
         shell: bash
         run: |
           set -e
@@ -106,6 +99,7 @@ jobs:
             "platform-tools" \
             "platforms;android-37" \
             "platforms;android-36-ext1" \
+            "build-tools;36.0.0" \
             "ndk;28.2.13676358" \
             "cmake;3.31.4"
 
@@ -113,40 +107,43 @@ jobs:
             --sdk_root="$ANDROID_HOME" \
             --list_installed
 
-      - name: Verify Android Toolchain
+      - name: Verify SDK Installation
         shell: bash
         run: |
           set -e
-
-          java -version
-          adb version
 
           test -d "$ANDROID_HOME/platforms/android-37"
           test -d "$ANDROID_HOME/platforms/android-36-ext1"
           test -d "$ANDROID_HOME/ndk/28.2.13676358"
           test -d "$ANDROID_HOME/cmake/3.31.4"
 
-          echo "Android toolchain verification passed."
+          echo "All required SDK packages verified."
 
-      - name: Verify Project Configuration
+      - name: Verify Project Files
         shell: bash
         run: |
           set -e
-
           cd "$PROJECT_DIR"
 
-          test -f settings.gradle.kts
-          test -f build.gradle.kts
-          test -f gradle.properties
-          test -f gradle/libs.versions.toml
-          test -f gradlew
-          test -f gradle/wrapper/gradle-wrapper.jar
-          test -f gradle/wrapper/gradle-wrapper.properties
-          test -f app/build.gradle.kts
+          for FILE in \
+            settings.gradle.kts \
+            build.gradle.kts \
+            gradle.properties \
+            gradle/libs.versions.toml \
+            gradle/wrapper/gradle-wrapper.jar \
+            gradle/wrapper/gradle-wrapper.properties \
+            gradlew \
+            app/build.gradle.kts
+          do
+            if [ ! -s "$FILE" ]; then
+              echo "ERROR: Missing project file: $FILE"
+              exit 1
+            fi
+          done
 
           chmod +x gradlew
 
-          echo "Project configuration verified."
+          echo "Project files verified."
 
       - name: Verify AI Libraries
         shell: bash
@@ -154,23 +151,20 @@ jobs:
           set -e
           cd "$PROJECT_DIR"
 
-          for LIB in \
+          for FILE in \
             libs/tn_security-release.aar \
             libs/gguf_lib-release.aar \
             libs/ai_sherpa-release.aar \
             libs/ai_sd-release.aar
           do
-            if [ ! -s "$LIB" ]; then
-              echo "ERROR: Missing or empty library: $LIB"
+            if [ ! -s "$FILE" ]; then
+              echo "ERROR: Missing library: $FILE"
               exit 1
             fi
 
-            unzip -t "$LIB" >/dev/null
-            echo "Library verified: $LIB"
+            unzip -t "$FILE" >/dev/null
+            echo "Verified: $FILE"
           done
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
 
       - name: Verify Gradle Wrapper
         shell: bash
@@ -178,9 +172,10 @@ jobs:
           set -e
           cd "$PROJECT_DIR"
 
+          java -version
           ./gradlew --version
 
-      - name: Build ToolNeuron APK
+      - name: Build All Debug Modules
         shell: bash
         run: |
           set -e
@@ -190,33 +185,32 @@ jobs:
             --no-daemon \
             --no-configuration-cache \
             --max-workers=2 \
-            :app:assembleDebug \
+            --continue \
+            assembleDebug \
             --stacktrace
 
-      - name: Verify Generated APK
+      - name: Verify Main APK
         shell: bash
         run: |
           set -e
           cd "$PROJECT_DIR"
 
-          APK=$(find app/build/outputs/apk/debug \
-            -maxdepth 1 -type f -name "*.apk" | head -n 1)
+          APK="app/build/outputs/apk/debug/app-debug.apk"
 
-          if [ -z "$APK" ]; then
-            echo "ERROR: APK was not generated."
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: Main ToolNeuron APK not found."
+            find . -type f -name "*.apk"
             exit 1
           fi
 
-          test -s "$APK"
           unzip -t "$APK"
-
-          echo "APK generated successfully: $APK"
+          echo "Main APK verification passed."
 
       - name: Upload ToolNeuron APK
         uses: actions/upload-artifact@v4
         with:
           name: ToolNeuron-Android-APK
           path: |
-            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
