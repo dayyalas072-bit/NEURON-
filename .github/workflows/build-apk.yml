@@ -1,5 +1,5 @@
 
-name: ToolNeuron Complete APK Builder
+name: ToolNeuron - Complete Android APK Build
 
 on:
   release:
@@ -7,27 +7,30 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: GitHub Release tag
+        description: Release tag containing source ZIP
         required: true
         default: v1
 
 permissions:
   contents: read
-  actions: read
+
+concurrency:
+  group: toolneuron-apk-build
+  cancel-in-progress: false
 
 jobs:
   build:
     name: Build ToolNeuron Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
 
     steps:
-      # 1. Checkout repository
+      # 1. Checkout
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Download ZIP from Release
-      - name: Download ToolNeuron ZIP
+      # 2. Download ZIP
+      - name: Download Source ZIP
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
@@ -39,66 +42,140 @@ jobs:
             --pattern "ToolNeuron-re-write.zip" \
             --dir source
 
-      # 3. Extract ZIP automatically
-      - name: Extract Project ZIP
+          test -s source/ToolNeuron-re-write.zip
+
+      # 3. Verify and extract ZIP
+      - name: Extract and Verify Project
         run: |
+          unzip -t source/ToolNeuron-re-write.zip
           unzip -q source/ToolNeuron-re-write.zip -d source
 
-          test -f source/ToolNeuron-re-write/gradlew
-          test -f source/ToolNeuron-re-write/settings.gradle.kts
-          test -f source/ToolNeuron-re-write/app/build.gradle.kts
+          PROJECT_DIR=$(dirname "$(find source \
+            -type f -name gradlew -print -quit)")
 
-          echo "ZIP extraction successful"
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "Gradle wrapper missing"
+            exit 1
+          fi
 
-      # 4. Setup Java
+          test -f "$PROJECT_DIR/settings.gradle.kts"
+          test -f "$PROJECT_DIR/app/build.gradle.kts"
+          test -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar"
+          test -f "$PROJECT_DIR/gradle/libs.versions.toml"
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Project verified: $PROJECT_DIR"
+
+      # 4. Java
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
           cache: gradle
-          cache-dependency-path: source/ToolNeuron-re-write/**/*.gradle.kts
 
-      # 5. Setup Android SDK
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      # 6. Install required Android tools
-      - name: Install Android SDK NDK CMake
+      # 5. Locate Android SDK Manager
+      - name: Locate Android SDK Manager
         run: |
-          yes | sdkmanager --licenses || true
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
-          sdkmanager \
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER=$(command -v sdkmanager)
+          else
+            SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+              -type f -name sdkmanager 2>/dev/null \
+              | sort -V | tail -n 1)
+          fi
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Android SDK Manager not found"
+            exit 1
+          fi
+
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "SDK Manager: $SDKMANAGER"
+
+      # 6. Accept licenses and install SDK
+      - name: Install Android SDK and Native Tools
+        run: |
+          yes | "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            --licenses || true
+
+          "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-36" \
             "platforms;android-37" \
-            "platforms;android-36-ext1" \
             "ndk;28.2.13676358" \
             "cmake;3.31.4"
 
-      # 7. Build Android APK
-      - name: Build ToolNeuron APK
-        working-directory: source/ToolNeuron-re-write
+      # 7. Verify build tools
+      - name: Verify Android Toolchain
+        run: |
+          test -d "$ANDROID_HOME/platforms/android-37"
+          test -d "$ANDROID_HOME/ndk/28.2.13676358"
+          test -d "$ANDROID_HOME/cmake/3.31.4"
+
+          java -version
+          "$ANDROID_HOME/ndk/28.2.13676358/ndk-build" --version
+          "$ANDROID_HOME/cmake/3.31.4/bin/cmake" --version
+
+      # 8. Verify AAR libraries
+      - name: Verify AI Libraries
+        run: |
+          cd "$PROJECT_DIR"
+
+          test -s libs/gguf_lib-release.aar
+          test -s libs/ai_sherpa-release.aar
+          test -s libs/ai_sd-release.aar
+          test -s libs/tn_security-release.aar
+
+          echo "All four AAR libraries found"
+
+      # 9. Gradle configuration
+      - name: Verify Gradle
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           chmod +x gradlew
+          ./gradlew --version
 
+      # 10. Build Android application
+      - name: Compile ToolNeuron APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
           ./gradlew \
             :app:assembleDebug \
             --no-daemon \
+            --no-configuration-cache \
+            --max-workers=2 \
             --stacktrace
 
-      # 8. Verify APK
-      - name: Verify APK
+      # 11. Verify APK
+      - name: Verify Generated APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          find source/ToolNeuron-re-write/app/build/outputs/apk \
-            -name "*.apk" -type f
+          APK=$(find app/build/outputs/apk/debug \
+            -type f -name "*.apk" -print -quit)
 
-          test -n "$(find source/ToolNeuron-re-write/app/build/outputs/apk/debug \
-            -name '*.apk' -type f -print -quit)"
+          if [ -z "$APK" ]; then
+            echo "APK was not generated"
+            exit 1
+          fi
 
-      # 9. Upload APK Artifact
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+
+          ls -lh "$APK"
+          file "$APK"
+
+      # 12. Upload APK
       - name: Upload ToolNeuron APK
         uses: actions/upload-artifact@v4
         with:
           name: ToolNeuron-Android-APK
-          path: source/ToolNeuron-re-write/app/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJECT_DIR }}/${{ env.APK_PATH }}
           if-no-files-found: error
           retention-days: 30
