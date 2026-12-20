@@ -1,0 +1,57 @@
+
+name: ToolNeuron APK Builder
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+        default: v1
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          mkdir source
+          gh release download "$TAG" \
+            --pattern "ToolNeuron-re-write.zip" \
+            --dir source
+          unzip source/ToolNeuron-re-write.zip -d source
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK
+        run: |
+          sdkmanager "platforms;android-37"
+
+      - name: Build APK
+        working-directory: source/ToolNeuron-re-write
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ToolNeuron-APK
+          path: source/ToolNeuron-re-write/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
