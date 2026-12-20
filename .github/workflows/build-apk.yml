@@ -15,116 +15,131 @@ jobs:
   build:
     name: Build and Verify ToolNeuron APK
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
-      # 1. Checkout
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      # 2. Java
-      - name: Setup Java 17
+      - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      # 3. Android SDK
-      - name: Install Android SDK and Native Tools
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK Packages
-        run: |
-          yes | sdkmanager --licenses
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-          sdkmanager --list_installed
-
-      # 4. Detect Android project
-      - name: Detect Android Project
+      - name: Locate Android SDK Manager
         shell: bash
         run: |
-          if [ -d "android_app" ]; then
-            echo "PROJECT_DIR=android_app" >> "$GITHUB_ENV"
-          elif [ -d "app" ] && [ -f "app/build.gradle" ]; then
-            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
-          else
-            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager | sort -V | tail -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: Android SDK Manager not found."
+            exit 1
           fi
 
-          echo "Project directory detected."
+          chmod +x "$SDKMANAGER"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
 
-      # 5. Verify Android Toolchain
+          "$SDKMANAGER" --version
+
+      - name: Accept Android SDK Licenses
+        shell: bash
+        run: |
+          yes | "$SDKMANAGER" --licenses
+
+      - name: Install Required Android SDK Packages
+        shell: bash
+        run: |
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-37" \
+            "platforms;android-36-ext1" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.31.4"
+
+          "$SDKMANAGER" --list_installed
+
+      - name: Verify Project Files
+        shell: bash
+        run: |
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f gradle/wrapper/gradle-wrapper.jar
+          test -f gradle/wrapper/gradle-wrapper.properties
+          test -f gradlew
+
+          chmod +x gradlew
+
+          echo "Project and Gradle Wrapper verified."
+
       - name: Verify Android Toolchain
+        shell: bash
         run: |
           java -version
-          adb version
-          sdkmanager --version
-          test -d "$ANDROID_HOME/platforms/android-35"
-          test -d "$ANDROID_HOME/build-tools/35.0.0"
-          echo "Android Toolchain verification passed."
 
-      # 6. Verify AI Libraries
+          test -d "$ANDROID_HOME/platforms/android-37"
+          test -d "$ANDROID_HOME/platforms/android-36-ext1"
+          test -d "$ANDROID_HOME/ndk/28.2.13676358"
+          test -d "$ANDROID_HOME/cmake/3.31.4"
+
+          echo "Android SDK and Native Tools verified."
+
       - name: Verify AI Libraries
         shell: bash
         run: |
-          echo "Checking local AI libraries..."
-          find . -type f -name "*.aar" -size 0 -print -quit | grep -q . && {
-            echo "ERROR: Empty AAR library found."
-            exit 1
-          } || true
+          for FILE in \
+            libs/tn_security-release.aar \
+            libs/gguf_lib-release.aar \
+            libs/ai_sherpa-release.aar \
+            libs/ai_sd-release.aar
+          do
+            if [ ! -s "$FILE" ]; then
+              echo "ERROR: Missing or empty library: $FILE"
+              exit 1
+            fi
 
-          find . -type f \( -name "*.aar" -o -name "*.jar" \) -print
-          echo "AI library file check completed."
+            unzip -t "$FILE" >/dev/null
+            echo "Verified: $FILE"
+          done
 
-      # 7. Setup Gradle
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      # 8. Verify Gradle
-      - name: Verify Gradle
+      - name: Verify Gradle Wrapper
+        shell: bash
         run: |
-          gradle --version
-          test -f "$PROJECT_DIR/settings.gradle" -o \
-               -f "$PROJECT_DIR/settings.gradle.kts"
-          echo "Gradle project files found."
+          ./gradlew --version
 
-      # 9. Compile APK
-      - name: Compile ToolNeuron APK
+      - name: Build ToolNeuron Debug APK
+        shell: bash
         run: |
-          gradle -p "$PROJECT_DIR" --no-daemon clean assembleDebug
+          ./gradlew \
+            --no-daemon \
+            --no-configuration-cache \
+            clean assembleDebug \
+            --stacktrace
 
-      # 10. Verify Generated APK
       - name: Verify Generated APK
         shell: bash
         run: |
-          APK=$(find "$PROJECT_DIR" -type f \
-            -path "*/build/outputs/apk/*/*.apk" | head -n 1)
+          APK="app/build/outputs/apk/debug/app-debug.apk"
 
-          if [ -z "$APK" ]; then
-            echo "ERROR: APK was not generated."
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK not generated."
+            find . -path "*/build/outputs/apk/*" -type f
             exit 1
           fi
 
-          echo "APK found: $APK"
-          test -s "$APK"
           unzip -t "$APK"
-          echo "APK verification passed."
+          echo "APK verification successful."
 
-      # 11. Upload ToolNeuron APK
       - name: Upload ToolNeuron APK
         uses: actions/upload-artifact@v4
         with:
-          name: ToolNeuron-APK
-          path: |
-            **/build/outputs/apk/**/*.apk
+          name: ToolNeuron-Android-APK
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
