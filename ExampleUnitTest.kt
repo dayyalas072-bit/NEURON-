@@ -1,4 +1,4 @@
-package com.dark.hxs_encryptor
+package com.dark.native_server
 
 import org.junit.Test
 
