@@ -1,55 +1,54 @@
 cmake_minimum_required(VERSION 3.22.1)
-project("hxs_encryptor")
+project("native_server")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(FetchContent)
 
-set(HAVE_THREAD_SAFETY_ATTRIBUTES 0 CACHE INTERNAL "" FORCE)
-set(HAVE_STD_REGEX                0 CACHE INTERNAL "" FORCE)
-set(HAVE_STEADY_CLOCK             1 CACHE INTERNAL "" FORCE)
-set(BENCHMARK_ENABLE_TESTING     OFF CACHE BOOL "" FORCE)
-set(BENCHMARK_ENABLE_INSTALL     OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_COMPILE          OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_REQUIRE_OPENSSL  OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_REQUIRE_ZLIB     OFF CACHE BOOL "" FORCE)
+set(HTTPLIB_REQUIRE_BROTLI   OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
-    boringssl
-    GIT_REPOSITORY https://boringssl.googlesource.com/boringssl
-    GIT_TAG        617634bc015344093f5ea0b0a5b653c924cfa20d
+    cpp_httplib
+    GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git
+    GIT_TAG        v0.18.5
 )
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(boringssl)
+FetchContent_MakeAvailable(cpp_httplib)
 
-set(OQS_BUILD_ONLY_LIB ON  CACHE BOOL   "" FORCE)
-set(OQS_MINIMAL_BUILD  "KEM_ml_kem_768;SIG_ml_dsa_65" CACHE STRING "" FORCE)
-set(OQS_USE_OPENSSL    OFF CACHE BOOL   "" FORCE)
-set(OQS_DIST_BUILD     OFF CACHE BOOL   "" FORCE)
-set(BUILD_TESTING      OFF CACHE BOOL   "" FORCE)
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+set(JSON_Install    OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
-    liboqs
-    GIT_REPOSITORY https://github.com/open-quantum-safe/liboqs.git
-    GIT_TAG        0.12.0
+    nlohmann_json
+    GIT_REPOSITORY https://github.com/nlohmann/json.git
+    GIT_TAG        v3.11.3
 )
-FetchContent_MakeAvailable(liboqs)
+FetchContent_MakeAvailable(nlohmann_json)
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
-    memory_guard.cpp
-    crypto_engine.cpp
-    argon2.cpp
-    integrity.cpp
-    pq_kem.cpp
-    pq_sign.cpp
-    policy_engine.cpp
-    auth.cpp
-    boot_integrity.cpp
-    hxs_encryptor.cpp
+    server_crypto.cpp
+    server_auth.cpp
+    server_models.cpp
+    server_audit.cpp
+    server_webui.cpp
+    server_docs.cpp
+    server_rate_limit.cpp
+    server_staging.cpp
+    gen_session.cpp
+    reply_session.cpp
+    wav_codec.cpp
+    openai_schema.cpp
+    jvm_bridge.cpp
+    server_core.cpp
+    native_server.cpp
 )
 
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
-    ${boringssl_SOURCE_DIR}/include
-    ${liboqs_SOURCE_DIR}/src
-    ${liboqs_BINARY_DIR}/include
+    ${cpp_httplib_SOURCE_DIR}
+    ${nlohmann_json_SOURCE_DIR}/single_include
 )
 
 target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE
@@ -87,7 +86,4 @@ set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES
 target_link_libraries(${CMAKE_PROJECT_NAME}
     android
     log
-    ssl
-    crypto
-    oqs
 )

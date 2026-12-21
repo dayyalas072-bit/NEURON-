@@ -1,8 +1,11 @@
--keep class com.dark.hxs_encryptor.HxsEncryptor {
+# NativeServer JNI surface — native methods bind by exact name; the JVM bridge
+# upcalls into InferenceBridge.startGeneration / cancelGeneration / onRequestEvent
+# and the new per-engine entrypoints via a NewGlobalRef'd jobject. R8 must not
+# rename or strip these.
+-keep class com.dark.native_server.NativeServer {
     native <methods>;
     public <methods>;
-    <init>();
 }
--keep class com.dark.hxs_encryptor.HxsEncryptor$KeyPair { *; }
--keep class com.dark.hxs_encryptor.HxsEncryptor$EncapsResult { *; }
--keep class com.dark.hxs_encryptor.HxsEncryptor$Companion { *; }
+-keep class com.dark.native_server.NativeServer$* { *; }
+-keep class com.dark.native_server.InferenceBridge { *; }
+-keep class com.dark.native_server.BindMode { *; }

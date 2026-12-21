@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "com.dark.hxs_encryptor"
+    namespace = "com.dark.native_server"
     compileSdk {
         version = release(36) {
             minorApiLevel = 1
@@ -13,14 +13,14 @@ android {
 
     defaultConfig {
         minSdk = 29
+
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         consumerProguardFiles("consumer-rules.pro")
 
         externalNativeBuild {
             cmake {
-                cppFlags("-std=c++17 -fvisibility=hidden -fstack-protector-strong")
-                arguments(
-                    "-DANDROID_STL=c++_static",
-                )
+                cppFlags("-std=c++17", "-fvisibility=hidden", "-fstack-protector-strong")
+                arguments("-DANDROID_STL=c++_static")
             }
         }
         ndk {
@@ -31,6 +31,10 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 
@@ -58,6 +62,7 @@ android {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    implementation(libs.kotlinx.coroutines.android)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

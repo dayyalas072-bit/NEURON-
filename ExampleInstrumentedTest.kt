@@ -1,4 +1,4 @@
-package com.dark.download_manager
+package com.dark.native_server
 
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -19,6 +19,6 @@ class ExampleInstrumentedTest {
     fun useAppContext() {
         // Context of the app under test.
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("com.dark.download_manager.test", appContext.packageName)
+        assertEquals("com.dark.native_server.test", appContext.packageName)
     }
 }
