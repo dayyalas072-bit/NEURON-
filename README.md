@@ -1,236 +1,347 @@
-# HXD — Hex Downloader
+# HXS Encryptor
 
-A private, self-contained download engine for ToolNeuron. Designed for downloading large files (AI models, datasets) with full background survival, automatic resume, and zero leakage to the Android system.
+Cryptographic engine for the HXS (Hex-Storage) system. Native C++17 with Kotlin JNI bindings.
 
----
-
-## How HXD differs from Android's DownloadManager
-
-| Feature | Android DownloadManager | HXD |
-|---|---|---|
-| **Visibility to other apps** | Entries appear in system `Downloads` content provider | Fully private — no system content provider entries |
-| **MediaStore indexing** | Files auto-indexed by `MediaScanner` | Never indexed — files go exactly where you put them |
-| **Cookie sharing** | Shares cookies with system `CookieManager` | No cookies sent unless explicitly set |
-| **User-Agent** | Sends `AndroidDownloadManager/version` fingerprint | Empty by default — no fingerprint |
-| **Notification control** | System-controlled UI | Full control — grouped, no sound, lock-screen hidden |
-| **Resume granularity** | Internal, opaque | Explicit: byte-level, `Range` header, survives cold restart |
-| **Dependency** | System service (can be disabled by OEMs) | None — fully self-contained |
-| **Progress API** | `BroadcastReceiver` with polling | `Flow<HxdState>` — reactive, no polling |
-| **File finalization** | Non-atomic (can leave partial files) | Atomic `rename()` — either complete or nothing |
-| **Checksum** | Not supported | Optional SHA-256 verification post-download |
-| **Authorization headers** | Not supported | Arbitrary headers per-download |
-| **File I/O layer** | Java | C++ (POSIX `write`/`fsync`/`rename`) |
-| **Survives swipe from recents** | Yes | Yes (`stopWithTask="false"`) |
-| **Survives screen lock** | Yes | Yes (ForegroundService) |
+Built on **BoringSSL** (Google's OpenSSL fork) and **liboqs** (Open Quantum Safe). No Java-level crypto — everything runs in native code with hardware acceleration where available.
 
 ---
 
 ## Architecture
 
 ```
-┌────────────────────────────────────────────────────────┐
-│  App / ViewModel                                       │
-│  HxdManager.enqueue(ctx, url, destPath, options)       │
-│  HxdManager.observe(id) → Flow<HxdState>               │
-└──────────────────────┬─────────────────────────────────┘
-                       │ startForegroundService
-┌──────────────────────▼─────────────────────────────────┐
-│  HxdService  (ForegroundService, START_STICKY)         │
-│  ┌─────────────────────────────────────────────────┐   │
-│  │  Dispatcher coroutine (Dispatchers.IO)          │   │
-│  │  Semaphore(3) — max 3 concurrent downloads      │   │
-│  └──────────┬──────────┬─────────────┬─────────────┘   │
-│             │          │             │                  │
-│   ┌─────────▼──┐ ┌─────▼──┐ ┌───────▼──┐              │
-│   │ Download 1 │ │Download│ │ Download │              │
-│   │ coroutine  │ │   2    │ │    3     │              │
-│   └─────┬──────┘ └────┬───┘ └────┬─────┘              │
-│         │             │          │                     │
-│   HttpURLConnection (system TLS, redirect, Range)      │
-│         │ 64 KB chunks                                 │
-│   ┌─────▼──────────────────────────────────────────┐   │
-│   │  HxdNative (JNI) → libdownload_manager.so      │   │
-│   │  DownloadEngine (C++)                          │   │
-│   │  • POSIX write() to .hxd_tmp                  │   │
-│   │  • Rolling speed window (5 s, 30 samples)     │   │
-│   │  • fsync + atomic rename on complete          │   │
-│   │  • cancel / pause signalling (atomic flags)   │   │
-│   └────────────────────────────────────────────────┘   │
-│                                                        │
-│  HxdNotification — grouped progress, IMPORTANCE_LOW    │
-└────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────┐
+│              HxsEncryptor.kt                │
+│           (Kotlin public API)               │
+├─────────────────────────────────────────────┤
+│            hxs_encryptor.cpp                │
+│             (JNI bridge)                    │
+├──────┬──────┬───────┬──────────┬────────────┤
+│Crypto│Argon2│  PQ   │Integrity │ Memory     │
+│Engine│  id  │KEM/Sig│  Guard   │ Guard      │
+├──────┴──────┴───────┴──────────┴────────────┤
+│         BoringSSL        │      liboqs      │
+│    (AES, ChaCha, Ed25519,│  (ML-KEM-768,   │
+│     X25519, HKDF, SHA)   │   ML-DSA-65)    │
+└──────────────────────────┴──────────────────┘
 ```
 
 ---
 
-## C++ Engine
+## Capabilities
 
-The native layer (`libdownload_manager.so`) handles everything that touches disk:
-
-### `download_engine.cpp`
-- **`prepare(id, destPath)`** — opens `<destPath>.hxd_tmp` in append mode if it already exists (resume), or creates it fresh. Returns the resume offset.
-- **`write_chunk(id, data, offset, len)`** — writes raw bytes via POSIX `write()`. Returns `false` immediately if cancel or pause was signalled, or on I/O error (disk full, etc.).
-- **`complete(id)`** — calls `fsync()` then `rename()`. The rename is atomic on Linux — you either get the complete file or nothing. No partial final files.
-- **`fail(id)`** — closes the file descriptor. The `.hxd_tmp` is preserved for retry.
-- **`cancel(id)` / `pause(id)`** — sets an atomic flag; the next `write_chunk()` sees it and returns `false`.
-- **Speed tracking** — rolling deque of `(time_ms, downloaded_bytes)` samples, capped at 30 entries / 5 seconds. `calc_speed()` divides byte delta by time delta.
-
-### `persistence.cpp`
-Saves/loads the download queue to a compact binary file (`hxd_queue.bin`) in the app's internal files directory. Format: HXDQ magic + version + count + per-task record. Used to survive process death — on restart, `HxdService.onCreate()` calls `restoreQueue()` which re-enqueues in-progress tasks; they resume via `Range` headers.
+| Category | Algorithm | Purpose |
+|---|---|---|
+| Symmetric encryption | AES-256-GCM | Authenticated encryption (hardware-accelerated on ARMv8) |
+| Symmetric encryption | ChaCha20-Poly1305 | Authenticated encryption (fast on devices without AES instructions) |
+| Key derivation | Argon2id | Memory-hard password hashing (GPU/ASIC resistant) |
+| Key derivation | PBKDF2-SHA256 | Fallback password hashing (600k iterations default) |
+| Key derivation | HKDF-SHA256 | Deterministic key expansion from master keys |
+| Key exchange | X25519 | Classical elliptic curve Diffie-Hellman |
+| Key exchange | ML-KEM-768 (Kyber) | Post-quantum key encapsulation (NIST standard) |
+| Signatures | Ed25519 | Classical Edwards curve signatures |
+| Signatures | ML-DSA-65 (Dilithium) | Post-quantum digital signatures (NIST standard) |
+| Hashing | SHA-256 | General-purpose cryptographic hash |
+| CSPRNG | BoringSSL RAND_bytes | Cryptographically secure random number generation |
+| Anti-tamper | ptrace / proc inspection | Debugger, Frida, Xposed detection |
+| Anti-tamper | APK signature verification | Repackaging detection via cert hash comparison |
+| Anti-tamper | File integrity hashing | SHA-256 of .so / .dex files at runtime |
 
 ---
 
-## Features
+## Auto Cipher Selection
 
-### Automatic Resume
-If a download is interrupted (network loss, process kill, low battery), the `.hxd_tmp` file is preserved. On the next attempt:
-1. C++ `prepare()` detects the partial file and returns its size as `resumeOffset`.
-2. Kotlin sets `Range: bytes=resumeOffset-` on the HTTP connection.
-3. If the server responds `206 Partial Content`, download continues from the byte it stopped at.
-4. If the server responds `200 OK` (no Range support), the file is re-downloaded from scratch.
+The engine detects hardware AES support at runtime and selects the optimal cipher automatically:
 
-### Concurrency
-- 3 downloads run in parallel (configurable at compile time via `MAX_CONCURRENT`).
-- Additional enqueued downloads wait in a Kotlin `ArrayDeque` — no thread blocking.
-- Each active download is a child coroutine with a `SupervisorJob`, so one failure doesn't affect others.
+```
+ARMv8 with AES instructions  →  AES-256-GCM         (hardware-accelerated)
+ARMv8 without AES / ARMv7    →  ChaCha20-Poly1305   (faster in software)
+x86_64 (emulator)            →  AES-256-GCM         (AES-NI assumed)
+```
 
-### Privacy
-- **No User-Agent** by default. Pass `HxdOptions(userAgent = "MyAgent/1.0")` to set one explicitly.
-- **No cookies** — `Cookie: ""` is always sent, preventing accidental cookie leakage from the system `CookieManager`.
-- **No system content provider** — files are never registered in `MediaStore` or `Downloads`.
-- **Lock screen hidden** — notification visibility is `VISIBILITY_SECRET`.
-- **Authorization headers** — pass `HxdOptions(headers = mapOf("Authorization" to "Bearer $token"))` for gated downloads (e.g. HuggingFace gated models).
+Sealed data format includes a 1-byte cipher identifier, so data encrypted with either cipher is automatically decrypted with the correct algorithm:
 
-### Checksum Verification
+```
+Sealed format: [cipher_id : 1 byte][nonce : 12 bytes][ciphertext + auth_tag : N + 16 bytes]
+
+cipher_id 0x00 = AES-256-GCM
+cipher_id 0x01 = ChaCha20-Poly1305
+```
+
+This means a device with AES hardware can still read data written by a device without it, and vice versa.
+
+---
+
+## Post-Quantum Hybrid Cryptography
+
+Both key exchange and signatures use a **hybrid** scheme: classical + post-quantum algorithms combined so that if *either* algorithm holds, the data stays secure.
+
+### Hybrid KEM (Key Encapsulation)
+
+Used for: backup encryption, device-to-device key exchange, future sync protocols.
+
+```
+Classical:      X25519 (elliptic curve Diffie-Hellman)
+Post-quantum:   ML-KEM-768 / Kyber (NIST FIPS 203)
+Combination:    shared_secret = HKDF-SHA256(x25519_shared || mlkem_shared, info="hxs-hybrid-kem-v1")
+```
+
+Key sizes:
+- Public key: 1216 bytes (32 X25519 + 1184 ML-KEM)
+- Secret key: 2432 bytes (32 X25519 + 2400 ML-KEM)
+- Ciphertext: 1120 bytes (32 X25519 ephemeral + 1088 ML-KEM)
+- Shared secret: 32 bytes
+
+### Hybrid Signatures
+
+Used for: backup integrity verification, manifest signing.
+
+```
+Classical:      Ed25519 (Edwards curve)
+Post-quantum:   ML-DSA-65 / Dilithium (NIST FIPS 204)
+Verification:   BOTH signatures must be valid
+```
+
+Key sizes:
+- Public key: 1984 bytes (32 Ed25519 + 1952 ML-DSA)
+- Secret key: 4096 bytes (64 Ed25519 + 4032 ML-DSA)
+- Signature: up to 3373 bytes (64 Ed25519 + up to 3309 ML-DSA)
+
+---
+
+## Key Derivation
+
+### Argon2id (Primary)
+
+Memory-hard KDF that resists GPU and ASIC brute-force attacks. Used for deriving encryption keys from user passphrases.
+
+Default parameters (tunable per device):
+- Time cost: 3 iterations
+- Memory cost: 64 MB (65536 KiB)
+- Parallelism: 4 lanes
+- Output: 32 bytes
+- Salt: 16 bytes (random)
+
+Implementation is the RFC 9106 reference algorithm, vendored as a single C file (~280 lines). Uses BoringSSL's BLAKE2b for the internal hash. No threads — lanes are processed sequentially for maximum device compatibility.
+
+### PBKDF2-SHA256 (Fallback)
+
+Available as a lighter fallback where Argon2id's memory cost is too high. Default 600,000 iterations.
+
+### HKDF-SHA256 (Key Expansion)
+
+Used to derive purpose-specific keys from a master key. Not password-based — takes high-entropy input only.
+
 ```kotlin
-HxdManager.enqueue(
-    context, url, destPath,
-    HxdOptions(expectedSha256 = "abc123...")
+// Example: derive per-collection encryption key
+val collectionKey = encryptor.deriveKey(
+    ikm = masterKey,
+    salt = collectionId.toByteArray(),
+    info = "hxs-collection-dek-v1"
 )
 ```
-SHA-256 is computed in Kotlin (`MessageDigest`) as bytes are streamed. If the final digest doesn't match, the file is deleted and the task is marked `FAILED`.
 
-### Atomic Finalization
-The file is written to `<destPath>.hxd_tmp` during download. On completion: `fsync()` + `rename()`. The rename is an atomic syscall — the final file either exists in full or not at all. There are no half-written final files.
+---
+
+## Integrity & Anti-Tamper
+
+All checks run in native C++ code. They are *detection* mechanisms, not hard blocks — the Kotlin layer decides how to respond.
+
+### Debugger Detection
+
+- **ptrace self-trace**: calls `ptrace(PTRACE_TRACEME)` — fails if a debugger is already attached
+- **TracerPid check**: reads `/proc/self/status` for non-zero `TracerPid`
+
+### Frida Detection
+
+- Scans `/proc/self/maps` for `frida`, `gadget`, `linjector` strings
+- Checks `/proc/net/tcp` for default Frida port (27042 / 0x69A2)
+- Scans `/proc/self/fd` symlinks for Frida named pipes
+
+### Xposed / LSPosed Detection
+
+- Scans `/proc/self/maps` for `xposed`, `XposedBridge`, `lspd`, `LSPosed`, `edxp`, `riru`
+
+### APK Signature Binding
+
+The signing certificate's SHA-256 hash is baked into the key derivation chain. A repackaged APK with a different signing key produces different encryption keys and cannot decrypt existing data.
+
+```
+AppMasterKey = HKDF-SHA256(
+    ikm  = keystore_secret,
+    salt = SHA256(apk_signing_certificate),
+    info = "com.dark.tool_neuron.hxs"
+)
+```
+
+Verification flow:
+1. Kotlin side reads the APK signing cert via `PackageManager.GET_SIGNING_CERTIFICATES`
+2. Passes SHA-256 of cert to `verifyApkSignature(expected, actual)`
+3. Native side does constant-time comparison (`CRYPTO_memcmp`)
+
+### File Integrity
+
+`hashFile(path)` computes SHA-256 of any file. Use at startup to verify `.so` libraries and `classes.dex` against expected hashes injected at build time.
+
+---
+
+## Memory Security
+
+All sensitive data (keys, plaintext, passphrases) is handled through `SecureBuffer`:
+
+- Allocated via `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` — page-aligned
+- Locked in RAM via `mlock()` — prevents swapping to disk
+- Wiped via `OPENSSL_cleanse()` on destruction — guaranteed not optimized away
+- Move-only semantics — no accidental copies
+- JNI temporaries wiped after use
 
 ---
 
 ## Kotlin API
 
-### Enqueue
-
 ```kotlin
-val id = HxdManager.enqueue(
-    context  = context,
-    url      = "https://huggingface.co/model.gguf",
-    destPath = "${filesDir}/models/model.gguf",
-    options  = HxdOptions(
-        expectedSha256 = "abc123...",         // optional
-        headers        = mapOf(
-            "Authorization" to "Bearer $hfToken"
-        )
-    )
-)
+val encryptor = HxsEncryptor()
+
+// ── Symmetric encryption ──
+val key = encryptor.randomBytes(32)
+val sealed = encryptor.encrypt(plaintext, key)
+val decrypted = encryptor.decrypt(sealed, key)
+
+// With additional authenticated data (AAD)
+val sealed = encryptor.encrypt(plaintext, key, aad = metadata)
+val decrypted = encryptor.decrypt(sealed, key, aad = metadata)
+
+// ── Cipher detection ──
+val cipher = encryptor.detectOptimalCipher()
+// 0 = AES-256-GCM, 1 = ChaCha20-Poly1305
+
+// ── Key derivation ──
+val salt = encryptor.randomBytes(16)
+val derived = encryptor.argon2id(password.toByteArray(), salt)
+val derived = encryptor.pbkdf2(password.toByteArray(), salt)
+val subKey = encryptor.deriveKey(masterKey, salt, info = "purpose-string")
+
+// ── Hashing ──
+val hash = encryptor.sha256(data)
+
+// ── Secure wipe ──
+encryptor.secureWipe(sensitiveData)
+
+// ── Hybrid KEM (X25519 + ML-KEM-768) ──
+val keyPair = encryptor.hybridKemKeygen()
+val (ciphertext, sharedSecret) = encryptor.hybridKemEncaps(keyPair.publicKey)
+val recovered = encryptor.hybridKemDecaps(ciphertext, keyPair.secretKey)
+// sharedSecret == recovered
+
+// ── Hybrid signatures (Ed25519 + ML-DSA-65) ──
+val sigKeyPair = encryptor.hybridSignKeygen()
+val signature = encryptor.hybridSign(message, sigKeyPair.secretKey)
+val valid = encryptor.hybridVerify(message, signature, sigKeyPair.publicKey)
+
+// ── Integrity checks ──
+val debugged = encryptor.isDebuggerAttached()
+val blocked = encryptor.blockDebugger()
+val frida = encryptor.isFridaPresent()
+val xposed = encryptor.isXposedPresent()
+val sigValid = encryptor.verifyApkSignature(expectedHash, actualHash)
+val fileHash = encryptor.hashFile("/data/app/.../lib/arm64/libhxs.so")
 ```
 
-### Observe
+---
+
+## Build
+
+### Dependencies (fetched automatically via CMake FetchContent)
+
+| Dependency | Version | Purpose |
+|---|---|---|
+| BoringSSL | `617634bc` (Feb 2026) | AES-GCM, ChaCha20, Ed25519, X25519, HKDF, SHA, BLAKE2b, CSPRNG |
+| liboqs | 0.12.0 | ML-KEM-768 (Kyber), ML-DSA-65 (Dilithium) |
+| Argon2 | Reference impl (vendored) | Memory-hard password hashing |
+
+### Build Configuration
+
+- **C++ standard**: C++17
+- **NDK ABIs**: arm64-v8a, x86_64
+- **Min SDK**: 29 (Android 10)
+- **Symbol visibility**: hidden (only JNI exports visible)
+- **Optimizations**: LTO, section GC, ICF (release builds)
+- **Output**: `libhxs_encryptor.so`
+
+### Gradle
 
 ```kotlin
-// Single download
-lifecycleScope.launch {
-    HxdManager.observe(id).collect { state ->
-        state ?: return@collect
-        progressBar.progress = (state.progress * 100).toInt()
-        speedLabel.text      = state.speedFormatted
-        when (state.status) {
-            HxdStatus.COMPLETED -> showSuccess()
-            HxdStatus.FAILED    -> showError(state.error)
-            else                -> {}
-        }
-    }
+// In app/build.gradle.kts
+dependencies {
+    implementation(project(":hxs_encryptor"))
 }
-
-// All downloads
-lifecycleScope.launch {
-    HxdManager.tasks.collect { all ->
-        recyclerAdapter.submit(all)
-    }
-}
-```
-
-### Control
-
-```kotlin
-HxdManager.pause(id)               // pauses, preserves partial file
-HxdManager.resume(context, id)     // re-queues, continues via Range header
-HxdManager.cancel(id)              // cancels and deletes partial file
-HxdManager.cancelAll()             // cancels everything
 ```
 
 ---
 
-## Permissions
-
-Declared in the module manifest (merged automatically):
-
-| Permission | Why |
-|---|---|
-| `INTERNET` | HTTP/HTTPS downloads |
-| `FOREGROUND_SERVICE` | Required for ForegroundService |
-| `FOREGROUND_SERVICE_DATA_SYNC` | Android 14+ correct foreground type for file downloads |
-| `POST_NOTIFICATIONS` | Required for download progress notification (Android 13+) |
-
-**The host app must request `POST_NOTIFICATIONS` at runtime on Android 13+.** HXD cannot do this from a library module.
-
----
-
-## Service survival
-
-| Scenario | Behaviour |
-|---|---|
-| App goes to background | Service continues — ForegroundService |
-| Screen locks | Service continues — ForegroundService |
-| User swipes app from recents | Service continues — `stopWithTask="false"` |
-| Process killed by OS (low memory) | Service restarted by `START_STICKY`; queue restored from `hxd_queue.bin` |
-| Device rebooted | Service does NOT auto-start — app must call `enqueue()` or `restoreQueue()` on next launch |
-
----
-
-## File layout
+## File Structure
 
 ```
-<app internal storage>/
-├── hxd_queue.bin              ← persisted download queue (binary, HXDQ format)
-└── <your dest dir>/
-    ├── model.gguf             ← completed download (final)
-    └── model.gguf.hxd_tmp    ← in-progress or paused download (partial)
+hxs_encryptor/
+├── build.gradle.kts
+├── consumer-rules.pro
+├── src/main/
+│   ├── AndroidManifest.xml
+│   ├── cpp/
+│   │   ├── CMakeLists.txt          # Build config, BoringSSL + liboqs fetch
+│   │   ├── memory_guard.h/cpp      # SecureBuffer (mmap, mlock, cleanse)
+│   │   ├── crypto_engine.h/cpp     # AES-GCM, ChaCha20, Ed25519, X25519, HKDF, PBKDF2, SHA-256
+│   │   ├── argon2.h/cpp            # Argon2id reference implementation
+│   │   ├── integrity.h/cpp         # Debugger, Frida, Xposed, APK sig, file hash
+│   │   ├── pq_kem.h/cpp            # Hybrid KEM: X25519 + ML-KEM-768
+│   │   ├── pq_sign.h/cpp           # Hybrid signatures: Ed25519 + ML-DSA-65
+│   │   └── hxs_encryptor.cpp       # JNI bridge
+│   └── java/com/dark/hxs_encryptor/
+│       └── HxsEncryptor.kt         # Kotlin API
 ```
 
 ---
 
-## Build config
+## Security Properties
 
-| Property | Value |
+| Property | Guarantee |
 |---|---|
-| Min SDK | 29 (Android 10) |
-| C++ standard | C++17 |
-| ABI | arm64-v8a, x86_64 |
-| LTO | Thin LTO (release builds) |
-| Symbol visibility | hidden (all internal symbols stripped) |
-| Stack protection | `-fstack-protector-strong` |
-| Linker hardening | `-z relro`, `-z now`, `-z noexecstack` |
-| Dead code elimination | `--gc-sections`, `--icf=all` |
-| External dependencies | **None** |
+| Confidentiality | AES-256-GCM or ChaCha20-Poly1305 (256-bit keys) |
+| Integrity | GCM/Poly1305 authentication tags on all ciphertext |
+| Quantum resistance (symmetric) | AES-256 provides 128-bit post-quantum security (Grover's algorithm) |
+| Quantum resistance (key exchange) | Hybrid X25519 + ML-KEM-768 — secure if either algorithm holds |
+| Quantum resistance (signatures) | Hybrid Ed25519 + ML-DSA-65 — secure if either algorithm holds |
+| Password brute-force resistance | Argon2id with 64 MB memory cost (GPU/ASIC hardened) |
+| Key material protection | mmap + mlock + OPENSSL_cleanse (never swapped, guaranteed wiped) |
+| Anti-cloning | APK signing cert bound into key derivation |
+| Anti-debugging | ptrace self-trace + TracerPid monitoring |
+| Anti-instrumentation | Frida agent + Xposed framework detection |
 
 ---
 
-## Dependencies
+## Wire Format Reference
 
-| Dependency | Purpose |
-|---|---|
-| `androidx.core:core-ktx` | `NotificationCompat`, `startForegroundService` |
-| `kotlinx-coroutines-android` | `CoroutineScope`, `Semaphore`, `Flow`, `StateFlow` |
-| *(C++) Android system `liblog`* | Logging only |
-| *(C++) POSIX* | `open`, `write`, `fsync`, `rename`, `stat` |
+### Sealed Data (symmetric encryption)
 
-No OkHttp, no Retrofit, no Ktor, no libcurl, no libsodium.
+```
+Offset  Size    Field
+0       1       cipher_id (0x00 = AES-GCM, 0x01 = ChaCha20)
+1       12      nonce (random per encryption)
+13      N       ciphertext
+13+N    16      authentication tag (GCM or Poly1305)
+```
+
+### Hybrid KEM Ciphertext
+
+```
+Offset  Size    Field
+0       32      X25519 ephemeral public key
+32      1088    ML-KEM-768 ciphertext
+```
+
+### Hybrid Signature
+
+```
+Offset  Size       Field
+0       64         Ed25519 signature
+64      <=3309     ML-DSA-65 signature
+```

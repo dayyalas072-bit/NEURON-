@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace  = "com.dark.download_manager"
+    namespace = "com.dark.hxs_encryptor"
     compileSdk {
         version = release(36) {
             minorApiLevel = 1
@@ -12,16 +12,19 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        minSdk = 29  // Android 10 — ForegroundService works; POST_NOTIFICATIONS handled at runtime
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        minSdk = 29
         consumerProguardFiles("consumer-rules.pro")
 
         externalNativeBuild {
             cmake {
-                cppFlags("-std=c++17", "-fstack-protector-strong")
-                abiFilters += setOf("arm64-v8a", "x86_64")
+                cppFlags("-std=c++17 -fvisibility=hidden -fstack-protector-strong")
+                arguments(
+                    "-DANDROID_STL=c++_static",
+                )
             }
+        }
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
         }
     }
 
@@ -33,7 +36,7 @@ android {
 
     externalNativeBuild {
         cmake {
-            path    = file("src/main/cpp/CMakeLists.txt")
+            path("src/main/cpp/CMakeLists.txt")
             version = "3.31.4"
         }
     }
@@ -43,15 +46,18 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
 }
 
 dependencies {
-    // ForegroundService, NotificationCompat, startForegroundService
     implementation(libs.androidx.core.ktx)
-
-    // Coroutines: CoroutineScope, Semaphore, Flow, StateFlow
-    implementation(libs.kotlinx.coroutines.android)
-
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

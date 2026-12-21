@@ -1,4 +1,4 @@
-package com.dark.tool_neuron
+package com.dark.hxs_encryptor
 
 import org.junit.Test
 
