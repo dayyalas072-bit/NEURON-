@@ -1,4 +1,4 @@
-package com.dark.tool_neuron
+package com.dark.download_manager
 
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -19,6 +19,6 @@ class ExampleInstrumentedTest {
     fun useAppContext() {
         // Context of the app under test.
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("com.dark.tool_neuron", appContext.packageName)
+        assertEquals("com.dark.download_manager.test", appContext.packageName)
     }
 }
